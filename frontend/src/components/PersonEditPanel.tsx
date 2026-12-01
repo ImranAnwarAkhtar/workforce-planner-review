@@ -1,9 +1,10 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import toast from 'react-hot-toast';
 import {
   peopleApi, refDataApi, tbhCodesApi, countryAllocationsApi,
+  personCommentsApi, formUsersApi,
   type Person, type Discipline, type Level, type ContractType, type Region, type Country,
-  type CountryAllocation,
+  type CountryAllocation, type PersonComment, type FormUser,
 } from '../services/api';
 import { usePlanningCycle } from '../context/PlanningCycleContext';
 
@@ -78,6 +79,18 @@ export default function PersonEditPanel({ person, onClose, onSaved, countryAlloc
   // Country allocation editing state
   const [allocEntries, setAllocEntries] = useState<Record<number, string>>({});
   const [allocSaving, setAllocSaving]   = useState(false);
+
+  // Notes / threaded comments state
+  const [comments, setComments]               = useState<PersonComment[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentText, setCommentText]         = useState('');
+  const [commentSaving, setCommentSaving]     = useState(false);
+  const [formUsers, setFormUsers]             = useState<FormUser[]>([]);
+  const [showMentionDropdown, setShowMentionDropdown] = useState(false);
+  const [mentionQuery, setMentionQuery]       = useState('');
+  const [mentionStart, setMentionStart]       = useState(-1);
+  const [mentionDropdownIdx, setMentionDropdownIdx] = useState(0);
+  const commentInputRef = useRef<HTMLTextAreaElement>(null);
 
 
   const [form, setForm] = useState({
@@ -156,6 +169,21 @@ export default function PersonEditPanel({ person, onClose, onSaved, countryAlloc
     setAllocEntries(entries);
   }, [countryAllocs]);
 
+  // Load threaded comments when person changes (non-placeholder only)
+  useEffect(() => {
+    setComments([]);
+    setCommentText('');
+    setShowMentionDropdown(false);
+    if (!person?.id || PLACEHOLDER_TYPES.includes(person.contract_type_code ?? '')) return;
+    setCommentsLoading(true);
+    personCommentsApi.list(person.id).then(setComments).catch(() => {}).finally(() => setCommentsLoading(false));
+  }, [person?.id]);
+
+  // Load system users for @mention lookup (once on mount)
+  useEffect(() => {
+    formUsersApi.list().then(setFormUsers).catch(() => {});
+  }, []);
+
   // Build a lookup of existing NP values so they are preserved on save
   const existingNpMap = useMemo(() => {
     const m: Record<number, number> = {};
@@ -164,6 +192,10 @@ export default function PersonEditPanel({ person, onClose, onSaved, countryAlloc
     }
     return m;
   }, [countryAllocs]);
+
+  const filteredMentionUsers = mentionQuery
+    ? formUsers.filter(u => u.name.toLowerCase().includes(mentionQuery.toLowerCase()))
+    : formUsers;
 
   const allocTotal = countryGroups
     ? countryGroups.reduce((s, g) => s + (parseFloat(allocEntries[g.countryId] ?? '0') || 0), 0)
@@ -189,6 +221,50 @@ export default function PersonEditPanel({ person, onClose, onSaved, countryAlloc
     }
   }
 
+
+  function handleCommentInput(e: React.ChangeEvent<HTMLTextAreaElement>) {
+    const text = e.target.value;
+    setCommentText(text);
+    const cursorPos = e.target.selectionStart ?? text.length;
+    const before = text.slice(0, cursorPos);
+    const atMatch = before.match(/@([\w ]*)$/);
+    if (atMatch) {
+      setMentionStart(cursorPos - atMatch[0].length);
+      setMentionQuery(atMatch[1].trimStart());
+      setShowMentionDropdown(true);
+      setMentionDropdownIdx(0);
+    } else {
+      setShowMentionDropdown(false);
+      setMentionQuery('');
+      setMentionStart(-1);
+    }
+  }
+
+  function selectMentionUser(user: FormUser) {
+    if (mentionStart < 0) return;
+    const cursorPos = commentInputRef.current?.selectionStart ?? commentText.length;
+    const before = commentText.slice(0, mentionStart);
+    const after = commentText.slice(cursorPos);
+    setCommentText(before + '@' + user.name + ' ' + after);
+    setShowMentionDropdown(false);
+    setMentionQuery('');
+    setMentionStart(-1);
+    setTimeout(() => commentInputRef.current?.focus(), 0);
+  }
+
+  async function submitComment() {
+    if (!person?.id || !commentText.trim()) return;
+    setCommentSaving(true);
+    try {
+      const newComment = await personCommentsApi.create(person.id, commentText.trim());
+      setComments(prev => [...prev, newComment]);
+      setCommentText('');
+    } catch {
+      toast.error('Failed to add note');
+    } finally {
+      setCommentSaving(false);
+    }
+  }
 
   function set(field: string, value: unknown) {
     setForm(prev => ({ ...prev, [field]: value }));
@@ -452,13 +528,91 @@ export default function PersonEditPanel({ person, onClose, onSaved, countryAlloc
           {/* Comments / Notes */}
           <div style={FIELD}>
             <label style={LBL}>{isPlaceholder ? 'Comments' : 'Notes'}</label>
-            <textarea
-              rows={3}
-              style={{ ...INPUT, resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.5 }}
-              value={form.notes}
-              onChange={e => set('notes', e.target.value)}
-              placeholder={isPlaceholder ? 'Justification, context or comments…' : 'Notes…'}
-            />
+            {isPlaceholder ? (
+              <textarea
+                rows={3}
+                style={{ ...INPUT, resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.5 }}
+                value={form.notes}
+                onChange={e => set('notes', e.target.value)}
+                placeholder="Justification, context or comments…"
+              />
+            ) : (
+              <div>
+                {/* Legacy notes shown read-only if the record had a plain notes value */}
+                {form.notes && (
+                  <div style={{ marginBottom: 10, padding: '8px 10px', background: '#FAFAFA', border: '1px solid #E5E5E5', borderRadius: 5 }}>
+                    <div style={{ fontSize: 10, color: '#999', marginBottom: 4, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.07em' }}>Previous note</div>
+                    <div style={{ fontSize: 12, color: '#555', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>{form.notes}</div>
+                  </div>
+                )}
+                {/* Threaded comments */}
+                {(commentsLoading || comments.length > 0) && (
+                  <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
+                    {commentsLoading && <div style={{ fontSize: 12, color: '#AAA' }}>Loading…</div>}
+                    {comments.map(c => (
+                      <div key={c.id} style={{ padding: '8px 10px', background: '#F7F8FA', borderRadius: 6, border: '1px solid #EBEBEB' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                          <span style={{ fontSize: 11, fontWeight: 700, color: '#333' }}>{c.user_name}</span>
+                          <span style={{ fontSize: 11, color: '#AAA' }}>
+                            {new Date(c.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: '#444', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+                          {c.body.split(/(@[\w]+(?:\s[\w]+(?:\s[\w]+)?)?)/g).map((part, i) =>
+                            part.startsWith('@')
+                              ? <strong key={i} style={{ color: '#086AE3' }}>{part}</strong>
+                              : part
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {/* New comment input */}
+                <div style={{ position: 'relative' }}>
+                  <textarea
+                    ref={commentInputRef}
+                    rows={2}
+                    style={{ ...INPUT, resize: 'none', fontFamily: 'inherit', lineHeight: 1.5 }}
+                    value={commentText}
+                    onChange={handleCommentInput}
+                    onKeyDown={e => {
+                      if (!showMentionDropdown) return;
+                      if (e.key === 'ArrowDown') { e.preventDefault(); setMentionDropdownIdx(i => Math.min(i + 1, filteredMentionUsers.length - 1)); }
+                      else if (e.key === 'ArrowUp') { e.preventDefault(); setMentionDropdownIdx(i => Math.max(i - 1, 0)); }
+                      else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); if (filteredMentionUsers[mentionDropdownIdx]) selectMentionUser(filteredMentionUsers[mentionDropdownIdx]); }
+                      else if (e.key === 'Escape') setShowMentionDropdown(false);
+                    }}
+                    placeholder="Add a note… type @ to mention someone"
+                  />
+                  {showMentionDropdown && filteredMentionUsers.length > 0 && (
+                    <div style={{ position: 'absolute', bottom: '100%', left: 0, right: 0, background: '#FFF', border: '1px solid #DDD', borderRadius: 5, boxShadow: '0 2px 8px rgba(0,0,0,0.12)', zIndex: 10, maxHeight: 160, overflowY: 'auto' }}>
+                      {filteredMentionUsers.map((u, i) => (
+                        <div
+                          key={u.id}
+                          onMouseDown={e => { e.preventDefault(); selectMentionUser(u); }}
+                          style={{ padding: '7px 12px', fontSize: 12, cursor: 'pointer', background: i === mentionDropdownIdx ? '#EEF4FF' : 'transparent', color: '#222' }}
+                        >
+                          {u.name}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={submitComment}
+                  disabled={commentSaving || !commentText.trim()}
+                  style={{
+                    marginTop: 6, padding: '7px 14px', fontSize: 12, fontWeight: 600,
+                    background: (commentSaving || !commentText.trim()) ? '#E0E0E0' : '#086AE3',
+                    color: (commentSaving || !commentText.trim()) ? '#AAA' : '#FFF',
+                    border: 'none', borderRadius: 4, cursor: (commentSaving || !commentText.trim()) ? 'default' : 'pointer',
+                  }}
+                >
+                  {commentSaving ? 'Saving…' : 'Add Note'}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* ── Country Allocations (only shown when context is passed from Allocations page) ── */}
