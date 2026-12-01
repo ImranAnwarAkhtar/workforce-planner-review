@@ -469,14 +469,6 @@ export default function PersonEditPanel({ person, onClose, onSaved, countryAlloc
             </div>
           )}
 
-          {/* Email — non-placeholder records only */}
-          {!isPlaceholder && (
-            <div style={FIELD}>
-              <label style={LBL}>Email</label>
-              <input type="email" style={INPUT} value={form.email} onChange={e => set('email', e.target.value)}
-                placeholder="name@equinix.com" />
-            </div>
-          )}
 
           {/* Regions */}
           <div style={FIELD}>
